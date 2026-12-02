@@ -1,10 +1,13 @@
 """Unit and Starlette integration tests for Axon AI Studio."""
 
+import asyncio
+import json
 import os
 import py_compile
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -80,6 +83,44 @@ class TestAxonStudio(unittest.TestCase):
         gpus = tools_engine.query_gpu_nvml()
         self.assertGreaterEqual(len(gpus), 1)
         self.assertIn("MiB", gpus[0]["vram_total"])
+
+    def test_thinking_trap_and_search_loop_synthesis(self) -> None:
+        calls: list[dict] = []
+
+        async def fake_turn(client, model, prompt_messages, options, tools_payload, use_think_field, think, agent_mode):
+            calls.append({"tools": tools_payload is not None, "len": len(prompt_messages)})
+            if len(calls) == 1:
+                tc = [{"function": {"name": "web_search", "arguments": {"query": "test loop"}}}]
+                yield ("_result", {"had_error": False, "use_think_field": True, "clean_reply": "", "assistant_thinking": "Searching", "tool_calls": tc})
+            elif len(calls) == 2 and tools_payload is not None:
+                # Simulate Ollama post-tool thinking-only trap + duplicate search call variant
+                tc = [{"function": {"name": "web_search", "arguments": {"query": "test loop"}}}]
+                yield ("_result", {"had_error": False, "use_think_field": True, "clean_reply": "", "assistant_thinking": "Trapped", "tool_calls": tc})
+            else:
+                yield ("sse", json.dumps({"type": "token", "delta": "Synthesized answer"}) + "\n")
+                yield ("_result", {"had_error": False, "use_think_field": True, "clean_reply": "Synthesized answer", "assistant_thinking": "", "tool_calls": []})
+
+        async def fake_exec(ws, name, args):
+            return {"query": args.get("query", ""), "count": 0, "results": []}
+
+        async def run_scenario():
+            events = []
+            with patch.object(agent_engine, "_stream_ollama_turn", side_effect=fake_turn), \
+                 patch.object(agent_engine, "execute_tool", side_effect=fake_exec):
+                async for line in agent_engine.stream_agent_chat(
+                    model="huihui_ai/qwen3.5-abliterated:9b",
+                    messages=[{"role": "user", "content": "find test loop"}],
+                    workspace=LAB_ROOT / "workspace",
+                ):
+                    events.append(json.loads(line))
+            return events
+
+        out = asyncio.run(run_scenario())
+        tokens = "".join(e["delta"] for e in out if e.get("type") == "token")
+        tool_calls = [e for e in out if e.get("type") == "tool_call"]
+        self.assertEqual(tokens, "Synthesized answer")
+        self.assertEqual(len(tool_calls), 1)
+        self.assertFalse(calls[-1]["tools"])
 
     def test_starlette_endpoints_and_compile(self) -> None:
         client = TestClient(web_server.app)

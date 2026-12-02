@@ -53,8 +53,10 @@ def build_system_prompt(role_key: str, workspace: Path, agent_mode: bool) -> str
     if agent_mode:
         lines.append(
             "\nExecution & Efficiency Discipline (CRITICAL):\n"
+            "- For simple greetings or conversational messages needing no workspace/web data, respond directly without calling tools.\n"
             "- Never tell the user to run a command themselves or claim lack of system access—call tools directly.\n"
             "- Hardware/OS queries -> call `get_system_info()`.\n"
+            "- Web queries -> run 1-3 focused `web_search` queries (and `fetch_webpage` if needed), then synthesize a clear final answer—never repeat the same search.\n"
             "- Locate before reading: use `search_files` / `find_symbols` first, then `read_file` on needed line ranges.\n"
             "- Karpathy Loop: Think before coding -> minimal surgical change -> verify via `run_command` -> report only observed results.\n"
             "- Load matching `read_skill(name)` playbooks whenever a task aligns with an active skill."
@@ -111,6 +113,133 @@ def _prune_stale_tool_outputs(working_messages: List[Dict[str, Any]], keep_recen
     return compacted
 
 
+MAX_WEB_SEARCHES_PER_TURN = 4
+
+
+def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
+    """Decode tool call arguments safely whether delivered as dict or JSON string."""
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return raw_args if isinstance(raw_args, dict) else {}
+
+
+async def _stream_ollama_turn(
+    client: httpx.AsyncClient,
+    model: str,
+    prompt_messages: List[Dict[str, Any]],
+    options: Dict[str, Any],
+    tools_payload: Optional[List[Dict[str, Any]]],
+    use_think_field: bool,
+    think: bool,
+    agent_mode: bool,
+) -> AsyncGenerator[tuple[str, Any], None]:
+    """Stream one Ollama chat turn, yielding ('sse', line) chunks and final ('_result', dict)."""
+    def sse(payload: Dict[str, Any]) -> str:
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+
+    req_body: Dict[str, Any] = {
+        "model": model,
+        "messages": prompt_messages,
+        "stream": True,
+        "options": options,
+    }
+    if use_think_field:
+        req_body["think"] = bool(think)
+    if tools_payload:
+        req_body["tools"] = tools_payload
+
+    assistant_content = ""
+    assistant_thinking = ""
+    collected_tool_calls: List[Dict[str, Any]] = []
+    in_think_tag = False
+
+    for attempt in (0, 1):
+        try:
+            async with client.stream("POST", f"{OLLAMA_API_BASE}/api/chat", json=req_body) as resp:
+                if resp.status_code == 400 and attempt == 0 and "think" in req_body:
+                    err_probe = (await resp.aread()).decode("utf-8", errors="replace")
+                    if "think" in err_probe.lower():
+                        use_think_field = False
+                        req_body.pop("think", None)
+                        continue
+                    yield ("sse", sse({"type": "error", "error": f"Ollama HTTP 400: {err_probe}"}))
+                    yield ("_result", {"had_error": True, "use_think_field": use_think_field})
+                    return
+
+                if resp.status_code != 200:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                    yield ("sse", sse({"type": "error", "error": f"Ollama HTTP {resp.status_code}: {err_body}"}))
+                    yield ("_result", {"had_error": True, "use_think_field": use_think_field})
+                    return
+
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        pkt = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if pkt.get("error"):
+                        yield ("sse", sse({"type": "error", "error": pkt["error"]}))
+                        yield ("_result", {"had_error": True, "use_think_field": use_think_field})
+                        return
+
+                    msg = pkt.get("message") or {}
+                    if msg.get("thinking"):
+                        assistant_thinking += msg["thinking"]
+                        yield ("sse", sse({"type": "thinking", "delta": msg["thinking"]}))
+
+                    if msg.get("tool_calls"):
+                        collected_tool_calls.extend(msg["tool_calls"])
+
+                    token = msg.get("content") or ""
+                    if token:
+                        assistant_content += token
+                        if "<think>" in token:
+                            in_think_tag = True
+                        if in_think_tag:
+                            clean = token.replace("<think>", "").replace("</think>", "")
+                            if clean:
+                                assistant_thinking += clean
+                                yield ("sse", sse({"type": "thinking", "delta": clean}))
+                            if "</think>" in token:
+                                in_think_tag = False
+                        else:
+                            yield ("sse", sse({"type": "token", "delta": token}))
+
+                    if pkt.get("done"):
+                        yield ("sse", sse({
+                            "type": "metrics",
+                            "eval_count": pkt.get("eval_count", 0),
+                            "eval_duration": pkt.get("eval_duration", 0),
+                        }))
+                break
+        except httpx.HTTPError as exc:
+            yield ("sse", sse({"type": "error", "error": f"Connection error: {exc}"}))
+            yield ("_result", {"had_error": True, "use_think_field": use_think_field})
+            return
+
+    clean_reply = re.sub(r"<think>[\s\S]*?(?:</think>|$)", "", assistant_content, flags=re.IGNORECASE).strip()
+    if agent_mode and tools_payload is not None and not collected_tool_calls:
+        fb_calls, clean_reply = _extract_fallback_tool_calls(clean_reply)
+        if fb_calls:
+            collected_tool_calls = fb_calls
+
+    yield ("_result", {
+        "had_error": False,
+        "use_think_field": use_think_field,
+        "clean_reply": clean_reply,
+        "assistant_thinking": assistant_thinking.strip(),
+        "tool_calls": collected_tool_calls,
+    })
+
+
 async def stream_agent_chat(
     model: str,
     messages: List[Dict[str, Any]],
@@ -127,8 +256,9 @@ async def stream_agent_chat(
     def sse(payload: Dict[str, Any]) -> str:
         return json.dumps(payload, ensure_ascii=False) + "\n"
 
-    # Optional pre-turn instant web search enrichment when user enables Auto Search in Direct mode
-    working_messages = [{"role": "system", "content": build_system_prompt(role_key, workspace, agent_mode)}]
+    working_messages: List[Dict[str, Any]] = [
+        {"role": "system", "content": build_system_prompt(role_key, workspace, agent_mode)}
+    ]
     for m in messages:
         entry: Dict[str, Any] = {"role": m["role"], "content": m.get("content", "")}
         imgs = list(m.get("images") or [])
@@ -167,119 +297,30 @@ async def stream_agent_chat(
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
         use_think_field = any(k in model.lower() for k in ("qwen3", "deepseek-r1", "gemma4", "gpt-oss", "thinking"))
-        for step in range(max_steps if agent_mode else 1):
+        seen_calls: set[tuple[str, str]] = set()
+        web_search_count = 0
+        need_final_synthesis = False
+        last_thinking = ""
+        steps_limit = max_steps if agent_mode else 1
+
+        for step in range(steps_limit):
             prompt_messages = _prune_stale_tool_outputs(working_messages)
-            req_body: Dict[str, Any] = {
-                "model": model,
-                "messages": prompt_messages,
-                "stream": True,
-                "options": options,
-            }
-            if use_think_field:
-                req_body["think"] = bool(think)
-            if tools_payload:
-                req_body["tools"] = tools_payload
+            turn_res: Dict[str, Any] = {}
+            async for kind, payload in _stream_ollama_turn(
+                client, model, prompt_messages, options, tools_payload, use_think_field, think, agent_mode
+            ):
+                if kind == "sse":
+                    yield payload
+                else:
+                    turn_res = payload
 
-            assistant_content = ""
-            assistant_thinking = ""
-            collected_tool_calls: List[Dict[str, Any]] = []
-            in_think_tag = False
-
-            try:
-                async with client.stream("POST", f"{OLLAMA_API_BASE}/api/chat", json=req_body) as resp:
-                    if resp.status_code == 400 and "think" in req_body:
-                        err_probe = (await resp.aread()).decode("utf-8", errors="replace")
-                        if "think" in err_probe.lower():
-                            use_think_field = False
-                            req_body.pop("think", None)
-                            async with client.stream("POST", f"{OLLAMA_API_BASE}/api/chat", json=req_body) as retry_resp:
-                                if retry_resp.status_code != 200:
-                                    err_body = (await retry_resp.aread()).decode("utf-8", errors="replace")
-                                    yield sse({"type": "error", "error": f"Ollama HTTP {retry_resp.status_code}: {err_body}"})
-                                    return
-                                async for raw_line in retry_resp.aiter_lines():
-                                    line = raw_line.strip()
-                                    if not line:
-                                        continue
-                                    try:
-                                        pkt = json.loads(line)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    msg = pkt.get("message") or {}
-                                    if msg.get("tool_calls"):
-                                        collected_tool_calls.extend(msg["tool_calls"])
-                                    token = msg.get("content") or ""
-                                    if token:
-                                        assistant_content += token
-                                        yield sse({"type": "token", "delta": token})
-                                    if pkt.get("done"):
-                                        yield sse({
-                                            "type": "metrics",
-                                            "eval_count": pkt.get("eval_count", 0),
-                                            "eval_duration": pkt.get("eval_duration", 0),
-                                        })
-                        else:
-                            yield sse({"type": "error", "error": f"Ollama HTTP 400: {err_probe}"})
-                            return
-                    elif resp.status_code != 200:
-                        err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                        yield sse({"type": "error", "error": f"Ollama HTTP {resp.status_code}: {err_body}"})
-                        return
-                    else:
-                        async for raw_line in resp.aiter_lines():
-                            line = raw_line.strip()
-                            if not line:
-                                continue
-                            try:
-                                pkt = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
-
-                            if pkt.get("error"):
-                                yield sse({"type": "error", "error": pkt["error"]})
-                                return
-
-                            msg = pkt.get("message") or {}
-
-                            # Handle structured thinking field (Qwen3/Qwen3.5/DeepSeek in modern Ollama)
-                            if msg.get("thinking"):
-                                assistant_thinking += msg["thinking"]
-                                yield sse({"type": "thinking", "delta": msg["thinking"]})
-
-                            if msg.get("tool_calls"):
-                                collected_tool_calls.extend(msg["tool_calls"])
-
-                            token = msg.get("content") or ""
-                            if token:
-                                assistant_content += token
-                                # Route inline <think>...</think> tags cleanly into thinking channel too
-                                if "<think>" in token:
-                                    in_think_tag = True
-                                if in_think_tag:
-                                    clean = token.replace("<think>", "").replace("</think>", "")
-                                    if clean:
-                                        yield sse({"type": "thinking", "delta": clean})
-                                    if "</think>" in token:
-                                        in_think_tag = False
-                                else:
-                                    yield sse({"type": "token", "delta": token})
-
-                            if pkt.get("done"):
-                                yield sse({
-                                    "type": "metrics",
-                                    "eval_count": pkt.get("eval_count", 0),
-                                    "eval_duration": pkt.get("eval_duration", 0),
-                                })
-            except httpx.HTTPError as exc:
-                yield sse({"type": "error", "error": f"Connection error: {exc}"})
+            use_think_field = turn_res.get("use_think_field", use_think_field)
+            if turn_res.get("had_error"):
                 return
 
-            # Strip inline <think> tags for history & check fallback XML/bare-JSON tool calls
-            clean_reply = re.sub(r"<think>[\s\S]*?</think>", "", assistant_content, flags=re.IGNORECASE).strip()
-            if agent_mode and not collected_tool_calls:
-                fb_calls, clean_reply = _extract_fallback_tool_calls(clean_reply)
-                if fb_calls:
-                    collected_tool_calls = fb_calls
+            clean_reply = turn_res.get("clean_reply", "")
+            last_thinking = turn_res.get("assistant_thinking", "") or last_thinking
+            collected_tool_calls = turn_res.get("tool_calls", [])
 
             assistant_msg: Dict[str, Any] = {"role": "assistant", "content": clean_reply}
             if collected_tool_calls:
@@ -287,26 +328,36 @@ async def stream_agent_chat(
             working_messages.append(assistant_msg)
 
             if not collected_tool_calls or not agent_mode:
+                if not clean_reply:
+                    need_final_synthesis = True
                 break
 
-            # Execute every requested tool sequentially and feed results back to model
+            loop_halted = False
             for tc in collected_tool_calls:
                 fn = tc.get("function") or {}
                 tool_name = fn.get("name", "")
-                raw_args = fn.get("arguments", {})
-                if isinstance(raw_args, str):
-                    try:
-                        tool_args = json.loads(raw_args)
-                    except Exception:
-                        tool_args = {}
-                else:
-                    tool_args = raw_args or {}
+                tool_args = _parse_tool_args(fn.get("arguments", {}))
+                call_sig = (tool_name, json.dumps(tool_args, sort_keys=True, ensure_ascii=False))
+
+                if call_sig in seen_calls or (tool_name == "web_search" and web_search_count >= MAX_WEB_SEARCHES_PER_TURN):
+                    working_messages.append({
+                        "role": "tool",
+                        "content": json.dumps({
+                            "note": "Duplicate tool call or search budget reached. Synthesize your final answer now using the tool outputs above."
+                        }),
+                    })
+                    loop_halted = True
+                    need_final_synthesis = True
+                    break
+
+                seen_calls.add(call_sig)
+                if tool_name == "web_search":
+                    web_search_count += 1
 
                 yield sse({"type": "tool_call", "name": tool_name, "arguments": tool_args})
                 result = await execute_tool(workspace, tool_name, tool_args)
                 yield sse({"type": "tool_result", "name": tool_name, "result": result})
 
-                # Highlight created/downloaded files as artifacts in the UI
                 if tool_name in ("write_file", "download_file") and result.get("path") and not result.get("error"):
                     yield sse({"type": "artifact", "path": result["path"], "name": Path(result["path"]).name})
 
@@ -314,5 +365,32 @@ async def stream_agent_chat(
                     "role": "tool",
                     "content": json.dumps(result, ensure_ascii=False)[:6500],
                 })
+
+            if loop_halted or step == steps_limit - 1:
+                need_final_synthesis = True
+                break
+
+        if need_final_synthesis:
+            # Running a final pass with tools=None bypasses Ollama Qwen3.5's post-tool thinking-only trap
+            synth_messages = _prune_stale_tool_outputs(working_messages) + [{
+                "role": "system",
+                "content": "Synthesize and deliver your clear final response to the user now based on the conversation and tool results above.",
+            }]
+            synth_res: Dict[str, Any] = {}
+            async for kind, payload in _stream_ollama_turn(
+                client, model, synth_messages, options, None, use_think_field, think, False
+            ):
+                if kind == "sse":
+                    yield payload
+                else:
+                    synth_res = payload
+
+            if synth_res.get("had_error"):
+                return
+
+            final_reply = synth_res.get("clean_reply", "")
+            fallback_thinking = synth_res.get("assistant_thinking", "") or last_thinking
+            if not final_reply and fallback_thinking:
+                yield sse({"type": "token", "delta": fallback_thinking})
 
         yield sse({"type": "done"})

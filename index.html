@@ -906,7 +906,7 @@
 
     function renderBubbleContent(bubble, msg) {
       bubble.innerHTML = "";
-      if (msg.thinking) {
+      if (msg.thinking && msg.thinking.trim()) {
         const d = document.createElement("details");
         d.className = "step-card thinking";
         d.innerHTML = `<summary>Thinking Process</summary><div class="step-body">${escapeHtml(msg.thinking)}</div>`;
@@ -1014,7 +1014,16 @@
       renderAttachments();
       inp.value = "";
 
-      const botMsg = { role: "assistant", content: "", thinking: "", steps: [], artifacts: [], metrics: "" };
+      const botMsg = {
+        role: "assistant",
+        content: "",
+        thinking: "",
+        steps: [],
+        artifacts: [],
+        metrics: "",
+        evalCountSum: 0,
+        evalDurationSum: 0,
+      };
       sess.messages.push(botMsg);
       const botBubble = appendMessageElement(botMsg);
 
@@ -1026,11 +1035,18 @@
       document.getElementById("send-btn").style.display = "none";
 
       try {
-        const apiMessages = sess.messages.slice(0, -1).map(m => {
-          const obj = { role: m.role, content: m.content };
-          if (m.image_paths) obj.image_paths = m.image_paths;
-          return obj;
-        });
+        const apiMessages = sess.messages
+          .slice(0, -1)
+          .filter(m => {
+            const txt = (m.content || "").trim();
+            const isErr = txt.startsWith("**Error:**");
+            return !isErr && (Boolean(txt) || (m.image_paths && m.image_paths.length > 0));
+          })
+          .map(m => {
+            const obj = { role: m.role, content: m.content };
+            if (m.image_paths) obj.image_paths = m.image_paths;
+            return obj;
+          });
 
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -1046,6 +1062,10 @@
             num_ctx: Number(document.getElementById("ctx-select").value),
           }),
         });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status} ${res.statusText || "Server unavailable"}`);
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -1072,8 +1092,10 @@
                 if (!botMsg.artifacts.some(a => a.path === pkt.path)) botMsg.artifacts.push({ name: pkt.name, path: pkt.path });
                 refreshFiles();
               } else if (pkt.type === "metrics" && pkt.eval_duration > 0) {
-                const tps = (pkt.eval_count / (pkt.eval_duration / 1e9)).toFixed(1);
-                botMsg.metrics = `${pkt.eval_count} tokens · ${tps} tok/s`;
+                botMsg.evalCountSum = (botMsg.evalCountSum || 0) + (pkt.eval_count || 0);
+                botMsg.evalDurationSum = (botMsg.evalDurationSum || 0) + (pkt.eval_duration || 0);
+                const tps = (botMsg.evalCountSum / (botMsg.evalDurationSum / 1e9)).toFixed(1);
+                botMsg.metrics = `${botMsg.evalCountSum} tokens · ${tps} tok/s`;
               } else if (pkt.type === "error") {
                 botMsg.content += `\n\n**Error:** ${pkt.error}`;
               }
@@ -1086,7 +1108,11 @@
         if (err.name === "AbortError") {
           botMsg.content += "\n\n*(Stopped by user)*";
         } else {
-          botMsg.content += `\n\n**Error:** ${err.message}`;
+          const msgTxt = err && err.message ? err.message : "Unknown network error";
+          const isNet = /failed to fetch|network error|load failed/i.test(msgTxt);
+          botMsg.content += isNet
+            ? `\n\n**Error:** ${msgTxt} (Axon Studio backend restarted or disconnected — check Engine Online status above and resend.)`
+            : `\n\n**Error:** ${msgTxt}`;
         }
         renderBubbleContent(botBubble, botMsg);
       } finally {

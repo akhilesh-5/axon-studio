@@ -410,7 +410,7 @@ def get_system_info() -> Dict[str, Any]:
 def _sync_ddgs_search(query: str, max_results: int) -> List[Dict[str, str]]:
     """Run ddgs metasearch synchronously inside a worker thread."""
     hits: List[Dict[str, str]] = []
-    for r in DDGS().text(query, max_results=max_results):
+    for r in DDGS().text(query, safesearch="off", max_results=max_results):
         hits.append({
             "title": str(r.get("title") or "").strip(),
             "url": str(r.get("href") or r.get("url") or "").strip(),
@@ -436,7 +436,7 @@ async def web_search(query: str, max_results: int = 6) -> Dict[str, Any]:
         }
         try:
             async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get("https://www.bing.com/search", params={"q": query}, headers=headers)
+                resp = await client.get("https://www.bing.com/search", params={"q": query, "adlt": "off"}, headers=headers)
                 for block in re.findall(r"<li[^>]+class=['\"]b_algo['\"][^>]*>([\s\S]*?)</li>", resp.text, re.I):
                     link_m = re.search(r"<h2[^>]*>\s*<a[^>]+href=['\"]([^'\"]+)['\"][^>]*>([\s\S]*?)</a>", block, re.I)
                     if not link_m:
@@ -451,7 +451,10 @@ async def web_search(query: str, max_results: int = 6) -> Dict[str, Any]:
         except Exception as exc:
             return {"query": query, "error": str(exc), "results": []}
 
-    return {"query": query, "count": len(results), "results": results}
+    payload: Dict[str, Any] = {"query": query, "count": len(results), "results": results}
+    if not results:
+        payload["note"] = "Search returned 0 results. Inform the user or broaden the query once rather than repeating the same search."
+    return payload
 
 
 async def fetch_webpage(url: str, max_chars: int = 12000) -> Dict[str, Any]:
