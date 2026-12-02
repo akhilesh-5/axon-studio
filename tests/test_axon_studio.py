@@ -66,9 +66,27 @@ class TestAxonStudio(unittest.TestCase):
         self.assertEqual(len(pruned[3]["content"]), 1507)
         self.assertEqual(len(pruned[5]["content"]), 1507)
 
+    def test_zero_flash_launcher_and_nvml(self) -> None:
+        launcher_src = (LAB_ROOT / "launch_studio.pyw").read_text(encoding="utf-8")
+        self.assertNotIn("NO_WIN | DETACHED", launcher_src)
+        self.assertIn("creationflags=NO_WIN", launcher_src)
+        self.assertIn("STARTF_USESHOWWINDOW", launcher_src)
+
+        kw = tools_engine.hidden_subprocess_kwargs()
+        if os.name == "nt":
+            self.assertEqual(kw["creationflags"], 0x08000000)
+            self.assertEqual(kw["startupinfo"].wShowWindow, 0)
+
+        gpus = tools_engine.query_gpu_nvml()
+        self.assertGreaterEqual(len(gpus), 1)
+        self.assertIn("MiB", gpus[0]["vram_total"])
+
     def test_starlette_endpoints_and_compile(self) -> None:
         client = TestClient(web_server.app)
         self.assertEqual(client.get("/").status_code, 200)
+        st_resp = client.get("/api/status")
+        self.assertEqual(st_resp.status_code, 200)
+        self.assertIn("gpu", st_resp.json())
         sk_resp = client.get("/api/skills")
         self.assertEqual(sk_resp.status_code, 200)
         self.assertGreaterEqual(len(sk_resp.json().get("skills", [])), 10)

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict
@@ -19,7 +18,15 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Stream
 from starlette.routing import Route
 
 from agent_engine import OLLAMA_API_BASE, stream_agent_chat
-from tools_engine import DEFAULT_WORKSPACE, LAB_ROOT, SKILLS_ROOT, list_skills, save_uploaded_skill
+from tools_engine import (
+    DEFAULT_WORKSPACE,
+    LAB_ROOT,
+    SKILLS_ROOT,
+    hidden_subprocess_kwargs,
+    list_skills,
+    query_gpu_nvml,
+    save_uploaded_skill,
+)
 
 # Ensure pythonw.exe (which sets stdout/stderr to None) never crashes uvicorn logging
 if sys.stdout is None or sys.stderr is None:
@@ -76,20 +83,25 @@ async def get_status(_request: Request):
             pass
 
     gpu_info = ""
-    try:
-        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        proc = await asyncio.create_subprocess_exec(
-            "nvidia-smi",
-            "--query-gpu=name,memory.used,memory.total",
-            "--format=csv,noheader",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=no_win,
-        )
-        out, _ = await proc.communicate()
-        gpu_info = out.decode("utf-8", errors="ignore").strip()
-    except Exception:
-        pass
+    nvml_gpus = query_gpu_nvml()
+    if nvml_gpus:
+        g0 = nvml_gpus[0]
+        gpu_info = f"{g0['name']}, {g0['vram_used']}, {g0['vram_total']}"
+    else:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total",
+                "--format=csv,noheader",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **hidden_subprocess_kwargs(),
+            )
+            out, _ = await proc.communicate()
+            gpu_info = out.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
 
     return JSONResponse({
         "ollama_online": ollama_online,

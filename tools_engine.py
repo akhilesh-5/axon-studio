@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import ctypes
 import html
 import os
 import platform
@@ -203,22 +204,103 @@ def find_symbols(workspace: Path, path: str) -> Dict[str, Any]:
         return {"path": str(target), "error": str(exc)}
 
 
+def hidden_subprocess_kwargs() -> Dict[str, Any]:
+    """Return Win32 flags suppressing console creation and window flash across child processes."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    return {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        "startupinfo": si,
+    }
+
+
+def query_gpu_nvml() -> List[Dict[str, str]]:
+    """Query NVIDIA GPU telemetry directly via NVML DLL without spawning nvidia-smi."""
+    if os.name != "nt":
+        return []
+    nvml = None
+    for dll_path in (
+        r"C:\Windows\System32\nvml.dll",
+        r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        "nvml.dll",
+    ):
+        try:
+            nvml = ctypes.WinDLL(dll_path)
+            break
+        except OSError:
+            continue
+    if nvml is None:
+        return []
+
+    class _NvmlMem(ctypes.Structure):
+        _fields_ = [
+            ("total", ctypes.c_ulonglong),
+            ("free", ctypes.c_ulonglong),
+            ("used", ctypes.c_ulonglong),
+        ]
+
+    if nvml.nvmlInit_v2() != 0:
+        return []
+    gpus: List[Dict[str, str]] = []
+    try:
+        count = ctypes.c_uint()
+        if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+            return []
+        drv_buf = ctypes.create_string_buffer(80)
+        driver_ver = ""
+        if nvml.nvmlSystemGetDriverVersion(drv_buf, 80) == 0:
+            driver_ver = drv_buf.value.decode("utf-8", errors="ignore").strip()
+        for idx in range(count.value):
+            handle = ctypes.c_void_p()
+            if nvml.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) != 0:
+                continue
+            name_buf = ctypes.create_string_buffer(96)
+            name = (
+                name_buf.value.decode("utf-8", errors="ignore").strip()
+                if nvml.nvmlDeviceGetName(handle, name_buf, 96) == 0
+                else f"NVIDIA GPU {idx}"
+            )
+            mem = _NvmlMem()
+            if nvml.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) == 0:
+                mib = 1024 * 1024
+                entry = {
+                    "name": name,
+                    "vram_total": f"{mem.total // mib} MiB",
+                    "vram_free": f"{mem.free // mib} MiB",
+                    "vram_used": f"{mem.used // mib} MiB",
+                }
+                if driver_ver:
+                    entry["driver_version"] = driver_ver
+                gpus.append(entry)
+    except Exception:
+        return []
+    finally:
+        try:
+            nvml.nvmlShutdown()
+        except Exception:
+            pass
+    return gpus
+
+
 def run_command(workspace: Path, command: str, cwd: Optional[str] = None, timeout: int = 45) -> Dict[str, Any]:
     """Execute a shell/PowerShell command silently (CREATE_NO_WINDOW) inside the workspace."""
     work_dir = _resolve_workspace_path(workspace, cwd) if cwd else workspace
     if not work_dir.exists():
         work_dir = workspace
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", command],
             cwd=str(work_dir),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=max(5, min(120, int(timeout))),
-            creationflags=no_win,
+            **hidden_subprocess_kwargs(),
         )
         stdout = _compact_cli_output(proc.stdout or "", limit=5500)
         stderr = _compact_cli_output(proc.stderr or "", limit=3000)
@@ -269,7 +351,7 @@ def get_system_info() -> Dict[str, Any]:
         except Exception:
             continue
 
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    sub_kw = hidden_subprocess_kwargs()
     try:
         ps_res = subprocess.run(
             [
@@ -278,7 +360,7 @@ def get_system_info() -> Dict[str, Any]:
                 "$cs=(Get-CimInstance Win32_ComputerSystem | Select-Object -First 1); "
                 "Write-Output ($cpu.Name + '|' + $cs.Manufacturer + ' ' + $cs.Model)"
             ],
-            capture_output=True, text=True, timeout=6, creationflags=no_win,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, **sub_kw,
         )
         parts = (ps_res.stdout or "").strip().split("|")
         if parts and parts[0]:
@@ -288,30 +370,34 @@ def get_system_info() -> Dict[str, Any]:
     except Exception:
         pass
 
-    try:
-        nv = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=5, creationflags=no_win,
-        )
-        if nv.returncode == 0 and nv.stdout.strip():
-            for line in nv.stdout.strip().splitlines():
-                cols = [c.strip() for c in line.split(",")]
-                if len(cols) >= 4:
-                    info["gpus"].append({
-                        "name": cols[0],
-                        "vram_total": cols[1],
-                        "vram_free": cols[2],
-                        "driver_version": cols[3],
-                    })
-                else:
-                    info["gpus"].append({"raw": line.strip()})
-    except Exception:
-        pass
+    nvml_gpus = query_gpu_nvml()
+    if nvml_gpus:
+        info["gpus"].extend(nvml_gpus)
+    else:
+        try:
+            nv = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version", "--format=csv,noheader"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, **sub_kw,
+            )
+            if nv.returncode == 0 and nv.stdout.strip():
+                for line in nv.stdout.strip().splitlines():
+                    cols = [c.strip() for c in line.split(",")]
+                    if len(cols) >= 4:
+                        info["gpus"].append({
+                            "name": cols[0],
+                            "vram_total": cols[1],
+                            "vram_free": cols[2],
+                            "driver_version": cols[3],
+                        })
+                    else:
+                        info["gpus"].append({"raw": line.strip()})
+        except Exception:
+            pass
 
     try:
         ig = subprocess.run(
             ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name -join '; '"],
-            capture_output=True, text=True, timeout=5, creationflags=no_win,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, **sub_kw,
         )
         if ig.stdout.strip():
             info["display_adapters"] = ig.stdout.strip()
