@@ -1,0 +1,40 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Axon Runtime State & Logs
+studio.log
+.studio_state.json
+workspace/
+
+# OS & Editor
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.lnk
+
+# Ad-hoc machine maintenance / one-off host scripts (not part of Axon Studio)
+analyze_apps.py
+check_appx.py
+check_rm.py
+find_locking_procs.py
+find_locks.py
+find_registry_apps.py
+make_links.ps1
+migrate_admin_apps.bat
+migrate_apps.py
+migrate_user_caches.py
+move_spotify.ps1
+run_aider.ps1
+run_interpreter.ps1
+scan_large.py
+scan_targets.py
+setup_custom_domain.bat
+start_background_services.bat
+switch_prestage.py
+test_agent.py
+UltraDimmer.pyw
+ultra_dimmer.ico
