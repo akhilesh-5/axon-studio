@@ -5,12 +5,13 @@ from ctypes import wintypes
 import os
 import socket
 import subprocess
+import sys
 import time
 import webbrowser
 
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-FLAGS = NO_WIN | DETACHED
+SW_HIDE = 0
 SW_MAXIMIZE = 3
 
 OLLAMA_EXE = r"C:\Users\AKHILESH\AppData\Local\Programs\Ollama\ollama.exe"
@@ -18,6 +19,14 @@ VENV_PYTHONW = r"D:\Lab\.venv\Scripts\pythonw.exe"
 SERVER_SCRIPT = r"D:\Lab\web_server.py"
 BRAVE_EXE = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
 STUDIO_URL = "http://127.0.0.8:8420"
+
+
+def _hidden_startupinfo() -> subprocess.STARTUPINFO:
+    """Build a hidden Win32 STARTUPINFO so background daemons never show console windows."""
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = SW_HIDE
+    return si
 
 
 def is_port_open(host: str, port: int) -> bool:
@@ -59,7 +68,8 @@ def maximize_axon_window(timeout_sec: float = 8.0) -> bool:
     return False
 
 
-def main() -> None:
+def ensure_daemons() -> None:
+    """Start Ollama and Axon AI Studio server silently without console flash if not running."""
     env = {
         **os.environ,
         "OLLAMA_MODELS": r"D:\OllamaModels",
@@ -69,18 +79,39 @@ def main() -> None:
     }
 
     if not is_port_open("127.0.0.1", 11434) and os.path.exists(OLLAMA_EXE):
-        subprocess.Popen([OLLAMA_EXE, "serve"], env=env, creationflags=FLAGS)
+        subprocess.Popen(
+            [OLLAMA_EXE, "serve"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WIN,
+            startupinfo=_hidden_startupinfo(),
+        )
         for _ in range(15):
             if is_port_open("127.0.0.1", 11434):
                 break
             time.sleep(0.3)
 
     if not is_port_open("127.0.0.8", 8420):
-        subprocess.Popen([VENV_PYTHONW, SERVER_SCRIPT], cwd=r"D:\Lab", env=env, creationflags=FLAGS)
+        subprocess.Popen(
+            [VENV_PYTHONW, SERVER_SCRIPT],
+            cwd=r"D:\Lab",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            creationflags=NO_WIN,
+            startupinfo=_hidden_startupinfo(),
+        )
         for _ in range(15):
             if is_port_open("127.0.0.8", 8420):
                 break
             time.sleep(0.25)
+
+
+def main() -> None:
+    ensure_daemons()
+    if "--daemons-only" in sys.argv:
+        return
 
     if os.path.exists(BRAVE_EXE):
         si = subprocess.STARTUPINFO()
