@@ -115,6 +115,30 @@ def _extract_fallback_tool_calls(text: str) -> tuple[List[Dict[str, Any]], str]:
     return calls, cleaned
 
 
+def _estimate_tokens(text: str) -> int:
+    """Conservative token estimate (3 chars/token) safe for JSON, URLs, and code."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 2) // 3)
+
+
+def _msg_tokens(msg: Dict[str, Any]) -> int:
+    total = _estimate_tokens(str(msg.get("content") or "")) + 6
+    if msg.get("tool_calls"):
+        total += _estimate_tokens(json.dumps(msg["tool_calls"], ensure_ascii=False))
+    return total
+
+
+def _truncate_text(text: str, limit: int, marker: str) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= len(marker) + 20:
+        return text[: max(1, limit)]
+    head = int((limit - len(marker)) * 0.72)
+    tail = max(0, limit - len(marker) - head)
+    return text[:head] + marker + (text[-tail:] if tail else "")
+
+
 def _prune_stale_tool_outputs(working_messages: List[Dict[str, Any]], keep_recent: int = 3) -> List[Dict[str, Any]]:
     """Trim old tool outputs beyond the most recent turns so system prompt and schemas stay in context."""
     tool_indices = [idx for idx, m in enumerate(working_messages) if m.get("role") == "tool"]
@@ -130,6 +154,90 @@ def _prune_stale_tool_outputs(working_messages: List[Dict[str, Any]], keep_recen
                 continue
         compacted.append(msg)
     return compacted
+
+
+def _compact_messages_to_budget(
+    working_messages: List[Dict[str, Any]],
+    num_ctx: int,
+    tools_payload: Optional[List[Dict[str, Any]]] = None,
+    aggressive: bool = False,
+) -> List[Dict[str, Any]]:
+    """Enforce an input token budget so Ollama never returns HTTP 400 context-overflow errors."""
+    if not working_messages:
+        return []
+
+    ctx = max(2048, min(32768, int(num_ctx)))
+    schema_tokens = _estimate_tokens(json.dumps(tools_payload, ensure_ascii=False)) if tools_payload else 0
+    reserve = min(1400, max(512, ctx // 6)) if not aggressive else min(2048, max(768, ctx // 4))
+    budget = max(900, ctx - schema_tokens - reserve)
+
+    msgs = [dict(m) for m in _prune_stale_tool_outputs(working_messages, keep_recent=2 if aggressive else 3)]
+    total_toks = sum(_msg_tokens(m) for m in msgs)
+    if total_toks <= budget:
+        return msgs
+
+    # Pass 1: Compact older/large tool outputs while keeping structure intact
+    tool_cap = 1100 if aggressive else 2200
+    for idx, m in enumerate(msgs):
+        if m.get("role") == "tool":
+            raw = str(m.get("content") or "")
+            if len(raw) > tool_cap:
+                m["content"] = _truncate_text(raw, tool_cap, "\n...[compacted for context budget]...\n")
+    total_toks = sum(_msg_tokens(m) for m in msgs)
+    if total_toks <= budget:
+        return msgs
+
+    # Pass 2: Compact injected secondary system messages (e.g., large deep_research context)
+    sys_cap = 1800 if aggressive else 3000
+    for idx in range(1, len(msgs)):
+        if msgs[idx].get("role") == "system":
+            raw = str(msgs[idx].get("content") or "")
+            if len(raw) > sys_cap:
+                msgs[idx]["content"] = _truncate_text(raw, sys_cap, "\n...[research context compacted]...\n")
+    total_toks = sum(_msg_tokens(m) for m in msgs)
+    if total_toks <= budget:
+        return msgs
+
+    # Pass 3: Drop oldest non-system conversation turns cleanly (never orphan tool messages)
+    last_user_idx = 0
+    for idx in range(len(msgs) - 1, 0, -1):
+        if msgs[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+
+    while total_toks > budget and last_user_idx > 1:
+        drop_idx = 1
+        while drop_idx < last_user_idx and msgs[drop_idx].get("role") == "system":
+            drop_idx += 1
+        if drop_idx >= last_user_idx:
+            break
+        dropped = msgs.pop(drop_idx)
+        last_user_idx -= 1
+        # Keep tool_call / tool pairs aligned when dropping an assistant tool_call turn
+        if dropped.get("tool_calls"):
+            while drop_idx < last_user_idx and msgs[drop_idx].get("role") == "tool":
+                msgs.pop(drop_idx)
+                last_user_idx -= 1
+        total_toks = sum(_msg_tokens(m) for m in msgs)
+
+    # Pass 4: Final safety squeeze on largest remaining tool/user payloads
+    if total_toks > budget:
+        for cap in (1000, 600, 350):
+            for idx in range(1, len(msgs)):
+                if msgs[idx].get("role") in ("tool", "system", "assistant"):
+                    raw = str(msgs[idx].get("content") or "")
+                    if len(raw) > cap:
+                        msgs[idx]["content"] = _truncate_text(raw, cap, "\n...[compacted]...\n")
+            total_toks = sum(_msg_tokens(m) for m in msgs)
+            if total_toks <= budget:
+                break
+
+    if total_toks > budget and msgs and msgs[0].get("role") == "system":
+        raw_sys = str(msgs[0].get("content") or "")
+        if len(raw_sys) > 1200:
+            msgs[0]["content"] = _truncate_text(raw_sys, 1200, "\n...[skills list compacted]...\n")
+
+    return msgs
 
 
 MAX_WEB_SEARCHES_PER_TURN = 4
@@ -179,11 +287,20 @@ async def _stream_ollama_turn(
     for attempt in (0, 1):
         try:
             async with client.stream("POST", f"{OLLAMA_API_BASE}/api/chat", json=req_body) as resp:
-                if resp.status_code == 400 and attempt == 0 and "think" in req_body:
+                if resp.status_code == 400 and attempt == 0:
                     err_probe = (await resp.aread()).decode("utf-8", errors="replace")
-                    if "think" in err_probe.lower():
+                    err_low = err_probe.lower()
+                    if "think" in req_body and "think" in err_low:
                         use_think_field = False
                         req_body.pop("think", None)
+                        continue
+                    if "exceeds the available context size" in err_low or "context" in err_low:
+                        req_body["messages"] = _compact_messages_to_budget(
+                            req_body["messages"],
+                            int(options.get("num_ctx", 8192)),
+                            tools_payload=req_body.get("tools"),
+                            aggressive=True,
+                        )
                         continue
                     yield ("sse", sse({"type": "error", "error": f"Ollama HTTP 400: {err_probe}"}))
                     yield ("_result", {"had_error": True, "use_think_field": use_think_field})
@@ -379,7 +496,7 @@ async def stream_agent_chat(
         if dr.get("sources"):
             ctx_lines = ["Deep Research Sources (cite these URLs directly in your final report):"]
             for idx, src in enumerate(dr["sources"], 1):
-                ctx_lines.append(f"\n[{idx}] {src['title']} ({src['url']})\n{src['excerpt'][:2000]}")
+                ctx_lines.append(f"\n[{idx}] {src['title']} ({src['url']})\n{src['excerpt'][:1100]}")
             working_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
     elif auto_web_search and last_user_text:
         yield sse({"type": "tool_call", "name": "web_search", "arguments": {"query": last_user_text[:180]}})
@@ -423,7 +540,7 @@ async def stream_agent_chat(
         steps_limit = max_steps if agent_mode else 1
 
         for step in range(steps_limit):
-            prompt_messages = _prune_stale_tool_outputs(working_messages)
+            prompt_messages = _compact_messages_to_budget(working_messages, options["num_ctx"], tools_payload)
             turn_res: Dict[str, Any] = {}
             async for kind, payload in _stream_ollama_turn(
                 client, model, prompt_messages, options, tools_payload, use_think_field, think, agent_mode
@@ -482,7 +599,7 @@ async def stream_agent_chat(
 
                 working_messages.append({
                     "role": "tool",
-                    "content": json.dumps(result, ensure_ascii=False)[:6500],
+                    "content": json.dumps(result, ensure_ascii=False)[:3800],
                 })
 
             if loop_halted or step == steps_limit - 1:
@@ -491,10 +608,14 @@ async def stream_agent_chat(
 
         if need_final_synthesis:
             # Running a final pass with tools=None bypasses Ollama Qwen3.5's post-tool thinking-only trap
-            synth_messages = _prune_stale_tool_outputs(working_messages) + [{
-                "role": "system",
-                "content": "Synthesize and deliver your clear final response to the user now based on the conversation and tool results above.",
-            }]
+            synth_messages = _compact_messages_to_budget(
+                working_messages + [{
+                    "role": "system",
+                    "content": "Synthesize and deliver your clear final response to the user now based on the conversation and tool results above.",
+                }],
+                options["num_ctx"],
+                tools_payload=None,
+            )
             synth_res: Dict[str, Any] = {}
             async for kind, payload in _stream_ollama_turn(
                 client, model, synth_messages, options, None, use_think_field, think, False

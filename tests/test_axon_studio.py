@@ -129,6 +129,33 @@ class TestAxonStudio(unittest.TestCase):
         self.assertEqual(len(tool_calls), 1)
         self.assertFalse(calls[-1]["tools"])
 
+    def test_token_budget_compaction_fits_8k_with_tools(self) -> None:
+        msgs = [{"role": "system", "content": agent_engine.build_system_prompt("autonomous", LAB_ROOT / "workspace", True)}]
+        # Simulate a heavy multi-turn session with huge tool results (well over 8192 tokens raw)
+        for i in range(6):
+            msgs.append({"role": "user", "content": f"Question {i}: " + ("context " * 120)})
+            msgs.append({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": f"q{i}"}}}],
+            })
+            msgs.append({"role": "tool", "content": f"result_{i}_" + ("x" * 6000)})
+            msgs.append({"role": "assistant", "content": f"Answer {i}: " + ("details " * 120)})
+        msgs.append({"role": "user", "content": "Final question: summarize everything concisely."})
+
+        raw_toks = sum(agent_engine._msg_tokens(m) for m in msgs) + agent_engine._estimate_tokens(
+            json.dumps(tools_engine.TOOL_SCHEMAS, ensure_ascii=False)
+        )
+        self.assertGreater(raw_toks, 8192)
+
+        compacted = agent_engine._compact_messages_to_budget(msgs, num_ctx=8192, tools_payload=tools_engine.TOOL_SCHEMAS)
+        compacted_toks = sum(agent_engine._msg_tokens(m) for m in compacted) + agent_engine._estimate_tokens(
+            json.dumps(tools_engine.TOOL_SCHEMAS, ensure_ascii=False)
+        )
+        self.assertLess(compacted_toks, 8192)
+        self.assertEqual(compacted[0]["role"], "system")
+        self.assertIn("Final question", compacted[-1]["content"])
+
     def test_memory_and_cookbook_and_git_tool(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = memory_engine.MemoryStore(Path(td) / "test_mem.db")
