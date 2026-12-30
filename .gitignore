@@ -7,6 +7,8 @@ __pycache__/
 # Axon Runtime State & Logs
 studio.log
 .studio_state.json
+axon_memory.db
+.axon_connectors.json
 workspace/
 
 # OS & Editor
