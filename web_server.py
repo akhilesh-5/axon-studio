@@ -18,6 +18,8 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Stream
 from starlette.routing import Route
 
 from agent_engine import OLLAMA_API_BASE, stream_agent_chat
+from connectors_engine import build_cookbook, load_connectors, probe_openai_endpoint, save_connectors
+from memory_engine import MEMORY
 from tools_engine import (
     DEFAULT_WORKSPACE,
     LAB_ROOT,
@@ -146,13 +148,17 @@ async def pull_model(request: Request):
 
 async def chat_endpoint(request: Request):
     data = await request.json()
-    model = data.get("model") or "huihui_ai/qwen3.5-abliterated:9b"
+    model = data.get("model") or "huihui_ai/qwen3.5-abliterated:4b"
     messages = data.get("messages", [])
     role = data.get("role", "autonomous")
     agent_mode = bool(data.get("agent_mode", True))
     auto_web_search = bool(data.get("auto_web_search", False))
+    deep_research_mode = bool(data.get("deep_research", False))
+    unrestricted = bool(data.get("unrestricted", True))
     think = bool(data.get("think", True))
     num_ctx = int(data.get("num_ctx", 8192))
+    provider_base_url = str(data.get("provider_base_url") or "").strip()
+    provider_api_key = str(data.get("provider_api_key") or "").strip()
 
     return StreamingResponse(
         stream_agent_chat(
@@ -164,9 +170,85 @@ async def chat_endpoint(request: Request):
             auto_web_search=auto_web_search,
             think=think,
             num_ctx=num_ctx,
+            unrestricted=unrestricted,
+            deep_research_mode=deep_research_mode,
+            provider_base_url=provider_base_url,
+            provider_api_key=provider_api_key,
         ),
         media_type="application/x-ndjson",
     )
+
+
+async def unload_model(request: Request):
+    data = await request.json()
+    model_name = (data.get("model") or "").strip()
+    if not model_name:
+        return JSONResponse({"error": "Model name required"}, status_code=400)
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            r = await client.post(
+                f"{OLLAMA_API_BASE}/api/generate",
+                json={"model": model_name, "prompt": "", "keep_alive": 0},
+            )
+            return JSONResponse({"ok": r.status_code == 200, "model": model_name, "status": r.status_code})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def api_cookbook(_request: Request):
+    installed_tags = []
+    async with httpx.AsyncClient(timeout=6.0) as client:
+        try:
+            resp = await client.get(f"{OLLAMA_API_BASE}/api/tags")
+            if resp.status_code == 200:
+                installed_tags = [m.get("name", "") for m in (resp.json().get("models") or []) if m.get("name")]
+        except Exception:
+            pass
+    gpus = query_gpu_nvml()
+    return JSONResponse(build_cookbook(gpus, installed_tags))
+
+
+async def api_list_memory(request: Request):
+    q = (request.query_params.get("q") or "").strip()
+    items = MEMORY.recall(query=q, limit=60) if q else MEMORY.list_all(limit=80)
+    return JSONResponse({"memories": items})
+
+
+async def api_save_memory(request: Request):
+    data = await request.json()
+    res = MEMORY.remember(
+        str(data.get("key") or ""),
+        str(data.get("content") or ""),
+        str(data.get("category") or "general"),
+    )
+    code = 400 if res.get("error") else 200
+    return JSONResponse({"result": res, "memories": MEMORY.list_all(limit=80)}, status_code=code)
+
+
+async def api_delete_memory(request: Request):
+    mid = request.path_params.get("mid", "-1")
+    res = MEMORY.forget(int(mid)) if str(mid).isdigit() else {"error": "Invalid id"}
+    return JSONResponse({"result": res, "memories": MEMORY.list_all(limit=80)})
+
+
+async def api_get_connectors(_request: Request):
+    return JSONResponse(load_connectors())
+
+
+async def api_save_connectors(request: Request):
+    data = await request.json()
+    saved = save_connectors(data if isinstance(data, dict) else {})
+    return JSONResponse(saved)
+
+
+async def api_probe_connector(request: Request):
+    data = await request.json()
+    base_url = str(data.get("base_url") or "").strip()
+    api_key = str(data.get("api_key") or "").strip()
+    if not base_url:
+        return JSONResponse({"ok": False, "error": "base_url required"}, status_code=400)
+    res = await probe_openai_endpoint(base_url, api_key)
+    return JSONResponse(res)
 
 
 async def get_workspace(_request: Request):
@@ -351,7 +433,15 @@ routes = [
     Route("/api/status", get_status),
     Route("/api/models", get_models),
     Route("/api/models/pull", pull_model, methods=["POST"]),
+    Route("/api/models/unload", unload_model, methods=["POST"]),
+    Route("/api/cookbook", api_cookbook),
     Route("/api/chat", chat_endpoint, methods=["POST"]),
+    Route("/api/memory", api_list_memory),
+    Route("/api/memory", api_save_memory, methods=["POST"]),
+    Route("/api/memory/{mid}", api_delete_memory, methods=["DELETE"]),
+    Route("/api/connectors", api_get_connectors),
+    Route("/api/connectors", api_save_connectors, methods=["POST"]),
+    Route("/api/connectors/probe", api_probe_connector, methods=["POST"]),
     Route("/api/workspace", get_workspace),
     Route("/api/workspace", set_workspace, methods=["POST"]),
     Route("/api/files", list_workspace_files),

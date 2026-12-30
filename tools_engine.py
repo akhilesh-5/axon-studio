@@ -20,6 +20,8 @@ import httpx
 import psutil
 from ddgs import DDGS
 
+from memory_engine import MEMORY
+
 LAB_ROOT = Path(__file__).resolve().parent
 DEFAULT_WORKSPACE = LAB_ROOT / "workspace"
 SKILLS_ROOT = LAB_ROOT / "skills"
@@ -520,6 +522,87 @@ async def download_file(workspace: Path, url: str, filename: Optional[str] = Non
         return {"url": url, "error": str(exc)}
 
 
+async def deep_research(query: str, max_sources: int = 3) -> Dict[str, Any]:
+    """Odysseus-style multi-step research: search web, fetch top unique URLs, return condensed sources."""
+    max_sources = max(1, min(5, int(max_sources)))
+    search_res = await web_search(query, max_results=max(6, max_sources + 2))
+    hits = search_res.get("results") or []
+    sources: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for hit in hits:
+        url = (hit.get("url") or "").strip()
+        if not url or url in seen_urls or not url.startswith(("http://", "https://")):
+            continue
+        seen_urls.add(url)
+        page = await fetch_webpage(url, max_chars=4500)
+        if page.get("content"):
+            sources.append({
+                "title": hit.get("title", ""),
+                "url": page.get("url", url),
+                "snippet": hit.get("snippet", ""),
+                "excerpt": page["content"][:3200],
+            })
+        if len(sources) >= max_sources:
+            break
+    return {
+        "query": query,
+        "search_count": len(hits),
+        "fetched_count": len(sources),
+        "sources": sources,
+    }
+
+
+def git_status(workspace: Path) -> Dict[str, Any]:
+    """Inspect git branch, status, and recent commits in the active workspace without shell clutter."""
+    try:
+        kw = hidden_subprocess_kwargs()
+        st = subprocess.run(
+            ["git", "status", "-sb"], cwd=str(workspace), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=8, **kw,
+        )
+        if st.returncode != 0:
+            return {"is_git_repo": False, "error": (st.stderr or st.stdout or "Not a git repository").strip()}
+        lg = subprocess.run(
+            ["git", "log", "--oneline", "-n", "8"], cwd=str(workspace), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=8, **kw,
+        )
+        return {
+            "is_git_repo": True,
+            "workspace": str(workspace),
+            "status": (st.stdout or "").strip(),
+            "recent_commits": (lg.stdout or "").strip().splitlines(),
+        }
+    except Exception as exc:
+        return {"is_git_repo": False, "error": str(exc)}
+
+
+async def http_request(
+    url: str,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[str] = None,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Lightweight REST connector tool for testing local services or external HTTP APIs."""
+    m = (method or "GET").upper().strip()
+    if m not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}:
+        return {"error": f"Unsupported HTTP method: {m}"}
+    if not str(url).startswith(("http://", "https://")):
+        return {"error": "URL must start with http:// or https://"}
+    try:
+        async with httpx.AsyncClient(timeout=max(3, min(45, int(timeout))), follow_redirects=True) as client:
+            resp = await client.request(m, url, headers=headers or {}, content=body)
+            return {
+                "url": str(resp.url),
+                "method": m,
+                "status_code": resp.status_code,
+                "content_type": resp.headers.get("content-type", ""),
+                "body": _compact_cli_output(resp.text or "", limit=4500),
+            }
+    except Exception as exc:
+        return {"url": url, "method": m, "error": str(exc)}
+
+
 # --- Skills Management (Antigravity-style SKILL.md progressive disclosure) ---
 
 def _parse_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
@@ -823,6 +906,88 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "deep_research",
+            "description": "Multi-step web research: runs search and fetches top unique primary webpages for synthesis.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Research topic or question"},
+                    "max_sources": {"type": "integer", "description": "Number of sources to fetch (1-5, default 3)"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember_fact",
+            "description": "Save or update a persistent fact, preference, or project note across sessions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Short unique label (e.g. 'preferred_stack')"},
+                    "content": {"type": "string", "description": "Fact or note to remember"},
+                    "category": {"type": "string", "description": "Optional category (preference, project, rig, general)"},
+                },
+                "required": ["key", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "Search persistent cross-session user memory stored locally in SQLite.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search keywords (empty lists recent memories)"},
+                    "limit": {"type": "integer", "description": "Max items to return (default 8)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "forget_memory",
+            "description": "Delete a saved persistent memory entry by its numeric id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"memory_id": {"type": "integer", "description": "ID returned by recall_memory"}},
+                "required": ["memory_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Inspect git branch, working tree status, and recent commits in the active workspace.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "http_request",
+            "description": "Send an HTTP REST request (GET/POST/PUT/PATCH/DELETE) to a local service or external API connector.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Target HTTP/HTTPS URL"},
+                    "method": {"type": "string", "description": "HTTP verb (default GET)"},
+                    "headers": {"type": "object", "description": "Optional JSON object of request headers"},
+                    "body": {"type": "string", "description": "Optional raw request body string"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
 ]
 
 
@@ -853,6 +1018,23 @@ async def execute_tool(workspace: Path, name: str, args: Dict[str, Any]) -> Dict
             return await download_file(workspace, str(args.get("url", "")), args.get("filename"))
         if name == "read_skill":
             return read_skill(str(args.get("name", "")))
+        if name == "deep_research":
+            return await deep_research(str(args.get("query", "")), args.get("max_sources", 3))
+        if name == "remember_fact":
+            return MEMORY.remember(str(args.get("key", "")), str(args.get("content", "")), str(args.get("category", "general")))
+        if name == "recall_memory":
+            return {"memories": MEMORY.recall(str(args.get("query", "")), args.get("limit", 8))}
+        if name == "forget_memory":
+            return MEMORY.forget(args.get("memory_id", -1))
+        if name == "git_status":
+            return git_status(workspace)
+        if name == "http_request":
+            return await http_request(
+                str(args.get("url", "")),
+                str(args.get("method", "GET")),
+                args.get("headers") if isinstance(args.get("headers"), dict) else None,
+                str(args.get("body")) if args.get("body") is not None else None,
+            )
         return {"error": f"Unknown tool: {name}"}
     except Exception as exc:
         return {"error": f"Tool execution failure ({name}): {exc}"}

@@ -9,7 +9,8 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import httpx
 
-from tools_engine import TOOL_SCHEMAS, execute_tool, list_skills, web_search
+from memory_engine import MEMORY
+from tools_engine import TOOL_SCHEMAS, deep_research, execute_tool, list_skills, web_search
 
 OLLAMA_API_BASE = os.environ.get("OLLAMA_API_BASE", "http://127.0.0.1:11434")
 
@@ -34,8 +35,14 @@ ROLE_PROMPTS = {
 }
 
 
-def build_system_prompt(role_key: str, workspace: Path, agent_mode: bool) -> str:
-    """Assemble system prompt dynamically with active workspace path and enabled skills."""
+def build_system_prompt(
+    role_key: str,
+    workspace: Path,
+    agent_mode: bool,
+    unrestricted: bool = True,
+    memory_query: str = "",
+) -> str:
+    """Assemble system prompt dynamically with workspace, persistent memory, and enabled skills."""
     base = ROLE_PROMPTS.get(role_key, ROLE_PROMPTS["autonomous"])
     enabled_skills = [s for s in list_skills() if s.get("enabled")]
 
@@ -44,6 +51,16 @@ def build_system_prompt(role_key: str, workspace: Path, agent_mode: bool) -> str
         f"\nActive Workspace: {workspace}",
         "Files written or downloaded here appear directly in the user's Files sidebar for inspection or download.",
     ]
+
+    if unrestricted:
+        lines.append(
+            "\nLocal Mode Directive: You are running privately on the user's own hardware. "
+            "Be direct, candid, and non-preachy. Answer requests completely without lecturing, filler disclaimers, or unnecessary refusals."
+        )
+
+    mem_ctx = MEMORY.format_prompt_context(query=memory_query, limit=6)
+    if mem_ctx:
+        lines.append("\n" + mem_ctx)
 
     if enabled_skills and agent_mode:
         lines.append("\nAvailable Active Skills (call `read_skill` before using any skill whose description matches the task):")
@@ -56,8 +73,10 @@ def build_system_prompt(role_key: str, workspace: Path, agent_mode: bool) -> str
             "- For simple greetings or conversational messages needing no workspace/web data, respond directly without calling tools.\n"
             "- Never tell the user to run a command themselves or claim lack of system access—call tools directly.\n"
             "- Hardware/OS queries -> call `get_system_info()`.\n"
-            "- Web queries -> run 1-3 focused `web_search` queries (and `fetch_webpage` if needed), then synthesize a clear final answer—never repeat the same search.\n"
+            "- Web queries -> run 1-3 focused `web_search` queries (or `deep_research` for multi-source synthesis), then synthesize a clear final answer—never repeat the same search.\n"
+            "- Persistent memory -> call `remember_fact` when the user shares lasting preferences/projects; `recall_memory` to search earlier facts.\n"
             "- Locate before reading: use `search_files` / `find_symbols` first, then `read_file` on needed line ranges.\n"
+            "- Git & APIs -> use `git_status` for repo checks and `http_request` for testing local/remote endpoints.\n"
             "- Karpathy Loop: Think before coding -> minimal surgical change -> verify via `run_command` -> report only observed results.\n"
             "- Load matching `read_skill(name)` playbooks whenever a task aligns with an active skill."
         )
@@ -240,6 +259,66 @@ async def _stream_ollama_turn(
     })
 
 
+async def _stream_openai_compat_chat(
+    client: httpx.AsyncClient,
+    base_url: str,
+    api_key: str,
+    model: str,
+    working_messages: List[Dict[str, Any]],
+    temperature: float,
+) -> AsyncGenerator[str, None]:
+    """Stream chat from any OpenAI-compatible connector (LM Studio, llama.cpp, vLLM, OpenRouter)."""
+    import time
+
+    def sse(payload: Dict[str, Any]) -> str:
+        return json.dumps(payload, ensure_ascii=False) + "\n"
+
+    url = base_url.rstrip("/")
+    chat_url = f"{url}/chat/completions" if url.endswith("/v1") else f"{url}/v1/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload = {
+        "model": model,
+        "messages": working_messages,
+        "stream": True,
+        "temperature": temperature,
+    }
+    t0 = time.perf_counter()
+    tok_count = 0
+    try:
+        async with client.stream("POST", chat_url, json=payload, headers=headers) as resp:
+            if resp.status_code != 200:
+                err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                yield sse({"type": "error", "error": f"Connector HTTP {resp.status_code}: {err_body[:400]}"})
+                return
+            async for raw_line in resp.aiter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    pkt = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choice = (pkt.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    yield sse({"type": "thinking", "delta": delta["reasoning_content"]})
+                if delta.get("content"):
+                    tok_count += 1
+                    yield sse({"type": "token", "delta": delta["content"]})
+    except httpx.HTTPError as exc:
+        yield sse({"type": "error", "error": f"Connector error: {exc}"})
+        return
+    elapsed_ns = max(1, int((time.perf_counter() - t0) * 1e9))
+    yield sse({"type": "metrics", "eval_count": tok_count, "eval_duration": elapsed_ns})
+    yield sse({"type": "done"})
+
+
 async def stream_agent_chat(
     model: str,
     messages: List[Dict[str, Any]],
@@ -250,14 +329,33 @@ async def stream_agent_chat(
     think: bool = True,
     num_ctx: int = 8192,
     max_steps: int = 16,
+    unrestricted: bool = True,
+    deep_research_mode: bool = False,
+    provider_base_url: str = "",
+    provider_api_key: str = "",
 ) -> AsyncGenerator[str, None]:
-    """Run streaming Ollama chat with optional autonomous multi-step tool calling."""
+    """Run streaming Ollama/OpenAI-compatible chat with memory, deep research, and tools."""
 
     def sse(payload: Dict[str, Any]) -> str:
         return json.dumps(payload, ensure_ascii=False) + "\n"
 
+    last_user_text = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            last_user_text = str(m.get("content") or "").strip()
+            break
+
     working_messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": build_system_prompt(role_key, workspace, agent_mode)}
+        {
+            "role": "system",
+            "content": build_system_prompt(
+                role_key,
+                workspace,
+                agent_mode and not provider_base_url,
+                unrestricted=unrestricted,
+                memory_query=last_user_text[:200],
+            ),
+        }
     ]
     for m in messages:
         entry: Dict[str, Any] = {"role": m["role"], "content": m.get("content", "")}
@@ -270,21 +368,42 @@ async def stream_agent_chat(
                     imgs.append(base64.b64encode(target.read_bytes()).decode("ascii"))
                 except Exception:
                     pass
-        if imgs:
+        if imgs and not provider_base_url:
             entry["images"] = imgs
         working_messages.append(entry)
 
-    if auto_web_search and working_messages and working_messages[-1]["role"] == "user":
-        query_text = working_messages[-1]["content"].strip()
-        if query_text:
-            yield sse({"type": "tool_call", "name": "web_search", "arguments": {"query": query_text[:180]}})
-            sr = await web_search(query_text[:180], max_results=5)
-            yield sse({"type": "tool_result", "name": "web_search", "result": sr})
-            if sr.get("results"):
-                ctx_lines = ["Live Web Search Context:"]
-                for item in sr["results"]:
-                    ctx_lines.append(f"- {item['title']} ({item['url']}): {item['snippet']}")
-                working_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
+    if deep_research_mode and last_user_text:
+        yield sse({"type": "tool_call", "name": "deep_research", "arguments": {"query": last_user_text[:180], "max_sources": 3}})
+        dr = await deep_research(last_user_text[:180], max_sources=3)
+        yield sse({"type": "tool_result", "name": "deep_research", "result": dr})
+        if dr.get("sources"):
+            ctx_lines = ["Deep Research Sources (cite these URLs directly in your final report):"]
+            for idx, src in enumerate(dr["sources"], 1):
+                ctx_lines.append(f"\n[{idx}] {src['title']} ({src['url']})\n{src['excerpt'][:2000]}")
+            working_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
+    elif auto_web_search and last_user_text:
+        yield sse({"type": "tool_call", "name": "web_search", "arguments": {"query": last_user_text[:180]}})
+        sr = await web_search(last_user_text[:180], max_results=5)
+        yield sse({"type": "tool_result", "name": "web_search", "result": sr})
+        if sr.get("results"):
+            ctx_lines = ["Live Web Search Context:"]
+            for item in sr["results"]:
+                ctx_lines.append(f"- {item['title']} ({item['url']}): {item['snippet']}")
+            working_messages.append({"role": "system", "content": "\n".join(ctx_lines)})
+
+    # Optional OpenAI-compatible external connector path (LM Studio, llama.cpp, vLLM, OpenRouter)
+    if provider_base_url:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+            async for chunk in _stream_openai_compat_chat(
+                client,
+                provider_base_url,
+                provider_api_key,
+                model,
+                working_messages,
+                temperature=0.6 if think else 0.25,
+            ):
+                yield chunk
+        return
 
     tools_payload = TOOL_SCHEMAS if agent_mode else None
     options = {
