@@ -5,6 +5,7 @@ import json
 import os
 import py_compile
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,9 +16,11 @@ LAB_ROOT = Path(__file__).resolve().parent.parent
 if str(LAB_ROOT) not in sys.path:
     sys.path.insert(0, str(LAB_ROOT))
 
-import agent_engine  # noqa: E402
-import tools_engine  # noqa: E402
-import web_server    # noqa: E402
+import agent_engine       # noqa: E402
+import connectors_engine  # noqa: E402
+import memory_engine      # noqa: E402
+import tools_engine       # noqa: E402
+import web_server         # noqa: E402
 
 
 class TestAxonStudio(unittest.TestCase):
@@ -37,6 +40,10 @@ class TestAxonStudio(unittest.TestCase):
             "ai-ml-research",
             "deep-web-research",
             "python-project-builder",
+            "odysseus-deep-research",
+            "local-rig-optimizer",
+            "memory-workflows",
+            "api-connector-builder",
         }
         self.assertTrue(expected.issubset(slugs), f"Missing skills: {expected - slugs}")
         for slug in expected:
@@ -122,17 +129,57 @@ class TestAxonStudio(unittest.TestCase):
         self.assertEqual(len(tool_calls), 1)
         self.assertFalse(calls[-1]["tools"])
 
+    def test_memory_and_cookbook_and_git_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = memory_engine.MemoryStore(Path(td) / "test_mem.db")
+            saved = store.remember("gpu_rig", "RTX 4050 6GB VRAM", "rig")
+            self.assertEqual(saved["status"], "saved")
+            updated = store.remember("gpu_rig", "RTX 4050 6GB Laptop GPU", "rig")
+            self.assertEqual(updated["status"], "updated")
+            hits = store.recall("4050")
+            self.assertEqual(len(hits), 1)
+            self.assertIn("Laptop GPU", hits[0]["content"])
+            ctx = store.format_prompt_context("4050")
+            self.assertIn("Persistent User Memory", ctx)
+            deleted = store.forget(hits[0]["id"])
+            self.assertEqual(deleted["status"], "deleted")
+
+        cb = connectors_engine.build_cookbook(
+            [{"name": "NVIDIA GeForce RTX 4050 Laptop GPU", "vram_total": "6141 MiB", "vram_free": "5600 MiB"}],
+            ["huihui_ai/qwen3.5-abliterated:4b"],
+        )
+        self.assertEqual(cb["rig"]["vram_total_gb"], 6.0)
+        q4 = next(m for m in cb["models"] if m["tag"] == "huihui_ai/qwen3.5-abliterated:4b")
+        self.assertTrue(q4["installed"])
+        self.assertEqual(q4["fit"], "100% GPU")
+
+        gs = tools_engine.git_status(LAB_ROOT)
+        self.assertTrue(gs.get("is_git_repo"))
+
     def test_starlette_endpoints_and_compile(self) -> None:
         client = TestClient(web_server.app)
         self.assertEqual(client.get("/").status_code, 200)
         st_resp = client.get("/api/status")
         self.assertEqual(st_resp.status_code, 200)
         self.assertIn("gpu", st_resp.json())
+        cb_resp = client.get("/api/cookbook")
+        self.assertEqual(cb_resp.status_code, 200)
+        self.assertIn("models", cb_resp.json())
+        self.assertEqual(client.get("/api/memory").status_code, 200)
+        self.assertEqual(client.get("/api/connectors").status_code, 200)
         sk_resp = client.get("/api/skills")
         self.assertEqual(sk_resp.status_code, 200)
-        self.assertGreaterEqual(len(sk_resp.json().get("skills", [])), 10)
+        self.assertGreaterEqual(len(sk_resp.json().get("skills", [])), 14)
 
-        for fname in ("agent_engine.py", "tools_engine.py", "web_server.py", "agent_executor.py", "launch_studio.pyw"):
+        for fname in (
+            "agent_engine.py",
+            "connectors_engine.py",
+            "memory_engine.py",
+            "tools_engine.py",
+            "web_server.py",
+            "agent_executor.py",
+            "launch_studio.pyw",
+        ):
             py_compile.compile(str(LAB_ROOT / fname), doraise=True)
 
 

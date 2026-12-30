@@ -160,7 +160,7 @@
     .sidebar.collapsed { width: 0; overflow: hidden; border-right: none; }
     .side-tabs {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       border-bottom: 1px solid var(--border);
       background: #0a0e15;
       padding: 6px;
@@ -533,6 +533,8 @@
 
     <div class="header-controls">
       <select id="model-select" class="ctrl-select" title="Active Local Model"></select>
+      <button class="btn" onclick="openCookbookModal()" title="Hardware Rig Scanner, Model Cookbook & Connectors">⚙ Rig</button>
+      <button class="btn" onclick="openCompareModal()" title="Side-by-side Model Compare">⚖ Compare</button>
       <button class="btn" onclick="openPullModal()">+ Models</button>
       <select id="ctx-select" class="ctrl-select" title="Context Length (KV Cache Budget)">
         <option value="4096">4K Ctx (Fastest)</option>
@@ -556,6 +558,7 @@
         <button class="side-tab active" onclick="switchSideTab('chats', this)">Chats</button>
         <button class="side-tab" onclick="switchSideTab('files', this)">Files</button>
         <button class="side-tab" onclick="switchSideTab('skills', this)">Skills</button>
+        <button class="side-tab" onclick="switchSideTab('memory', this)">Memory</button>
       </div>
 
       <!-- Chats Panel -->
@@ -601,6 +604,19 @@
         </div>
         <div id="skills-list" style="display:flex;flex-direction:column;gap:6px;"></div>
       </div>
+
+      <!-- Memory Panel -->
+      <div id="panel-memory" class="side-panel">
+        <div class="section-head">
+          <span>Persistent Memory (SQLite)</span>
+          <button class="btn btn-sm" onclick="refreshMemory()">↻</button>
+        </div>
+        <input id="mem-search" class="ws-input" placeholder="Search memories..." oninput="refreshMemory()">
+        <input id="mem-key" class="ws-input" placeholder="Key (e.g. preferred_stack)">
+        <textarea id="mem-content" class="ws-input" rows="2" placeholder="Fact to remember across chats..."></textarea>
+        <button class="btn btn-primary btn-sm" style="justify-content:center;" onclick="saveMemory()">+ Save Memory</button>
+        <div id="memory-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+      </div>
     </aside>
 
     <!-- Main Stage -->
@@ -640,8 +656,10 @@
           <textarea id="prompt-input" placeholder="Ask anything, paste screenshots (Ctrl+V), drop files, or run an agent task... (Shift+Enter for newline)" onkeydown="onPromptKey(event)"></textarea>
           <div class="composer-footer">
             <div class="toggle-group">
-              <div id="chip-agent" class="mode-chip on" onclick="toggleChip('agent')" title="Allow reading/writing files, running commands, web search, and skills">⚡ Agent Tools: ON</div>
+              <div id="chip-agent" class="mode-chip on" onclick="toggleChip('agent')" title="Allow reading/writing files, running commands, web search, memory, and skills">⚡ Agent Tools: ON</div>
               <div id="chip-think" class="mode-chip on" onclick="toggleChip('think')" title="Enable extended reasoning (<think> trace) on Qwen3/3.5 models">🧠 Deep Think: ON</div>
+              <div id="chip-unrestricted" class="mode-chip on" onclick="toggleChip('unrestricted')" title="Direct, candid local-first mode without filler disclaimers">🔓 Unrestricted: ON</div>
+              <div id="chip-research" class="mode-chip" onclick="toggleChip('research')" title="Odysseus-style multi-source Deep Research (auto-fetches top webpages)">🔬 Deep Research: OFF</div>
               <div id="chip-web" class="mode-chip" onclick="toggleChip('web')" title="Automatically run live DuckDuckGo web search before answering">🌐 Auto Search: OFF</div>
               <button class="btn btn-sm" onclick="document.getElementById('file-upload-input').click()">📎 Attach</button>
             </div>
@@ -660,20 +678,68 @@
     <div class="modal-card">
       <div class="section-head"><span>Download / Pull Local Ollama Model</span><button class="btn btn-sm" onclick="closePullModal()">✕</button></div>
       <div class="modal-body">
-        <div style="font-size:12px;color:var(--text-muted);">Recommended for RTX 4050 (6 GB VRAM) + 16 GB RAM:</div>
+        <div style="font-size:12px;color:var(--text-muted);">Top Free Unrestricted &amp; Thinking Models for RTX 4050 (6 GB VRAM):</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-          <button class="btn" onclick="startPull('huihui_ai/qwen3.5-abliterated:9b')">huihui_ai/qwen3.5-abliterated:9b (Best Think)</button>
-          <button class="btn" onclick="startPull('huihui_ai/qwen3-abliterated:8b')">huihui_ai/qwen3-abliterated:8b (Fast VRAM)</button>
-          <button class="btn" onclick="startPull('qwen3.5:9b')">qwen3.5:9b (Official Think)</button>
-          <button class="btn" onclick="startPull('huihui_ai/qwen3.5-abliterated:4b')">huihui_ai/qwen3.5-abliterated:4b (Lite)</button>
+          <button class="btn" onclick="startPull('huihui_ai/qwen3.5-abliterated:4b')">qwen3.5-abliterated:4b (100% GPU)</button>
+          <button class="btn" onclick="startPull('abliterant/qwen3.5-rana:4b')">qwen3.5-rana:4b (Vision+Think)</button>
+          <button class="btn" onclick="startPull('huihui_ai/qwen3.5-abliterated:9b')">qwen3.5-abliterated:9b (Max IQ)</button>
+          <button class="btn" onclick="startPull('richardyoung/qwen3-8b-abliterated')">qwen3-8b-abliterated (Balanced)</button>
           <button class="btn" onclick="startPull('huihui_ai/deepseek-r1-abliterated:8b')">deepseek-r1-abliterated:8b</button>
-          <button class="btn" onclick="startPull('qwen3:8b')">qwen3:8b</button>
+          <button class="btn" onclick="startPull('fredrezones55/Qwen3.5-Uncensored-HauhauCS-Aggressive:9b')">Qwen3.5-Uncensored-9B (Aggro)</button>
         </div>
         <div style="display:flex;gap:8px;margin-top:6px;">
-          <input id="custom-pull-input" class="field-input" placeholder="Enter Ollama model tag (e.g. huihui_ai/qwen3.5-abliterated:9b)">
+          <input id="custom-pull-input" class="field-input" placeholder="Enter Ollama model tag (e.g. huihui_ai/qwen3.5-abliterated:4b)">
           <button class="btn btn-primary" onclick="startPull(document.getElementById('custom-pull-input').value)">Pull</button>
         </div>
         <pre id="pull-log" class="preview-pre" style="min-height:90px;">Idle.</pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rig Cookbook & Connectors Modal -->
+  <div id="cookbook-modal" class="modal-backdrop" onclick="if(event.target===this) closeCookbookModal()">
+    <div class="modal-card" style="width:760px;">
+      <div class="section-head"><span>Hardware Rig Cookbook &amp; Connectors</span><button class="btn btn-sm" onclick="closeCookbookModal()">✕</button></div>
+      <div class="modal-body">
+        <div id="rig-summary" style="font-size:12px;color:var(--text-muted);background:var(--code-bg);padding:10px;border-radius:8px;border:1px solid var(--border);font-family:var(--mono);">Scanning rig...</div>
+        <div class="section-head" style="margin-top:4px;"><span>Active Loaded Models (VRAM)</span></div>
+        <div id="loaded-models-box" style="display:flex;flex-direction:column;gap:6px;"></div>
+        <div class="section-head" style="margin-top:4px;"><span>Recommended Free &amp; Unrestricted Models</span></div>
+        <div id="cookbook-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+        <div class="section-head" style="margin-top:6px;"><span>External OpenAI-Compatible Connector (LM Studio / llama.cpp / OpenRouter)</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:6px;">
+          <input id="conn-url" class="field-input" placeholder="http://127.0.0.1:1234/v1">
+          <input id="conn-key" class="field-input" placeholder="API key (optional for local)">
+          <button class="btn" onclick="probeConnector()">Test</button>
+        </div>
+        <div id="conn-status" style="font-size:11.5px;color:var(--text-muted);font-family:var(--mono);"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Side-by-Side Model Compare Modal -->
+  <div id="compare-modal" class="modal-backdrop" onclick="if(event.target===this) closeCompareModal()">
+    <div class="modal-card" style="width:920px;max-width:95vw;">
+      <div class="section-head"><span>Side-by-Side Model Compare (Odysseus Style)</span><button class="btn btn-sm" onclick="closeCompareModal()">✕</button></div>
+      <div class="modal-body">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <select id="cmp-model-a" class="ctrl-select"></select>
+          <select id="cmp-model-b" class="ctrl-select"></select>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input id="cmp-prompt" class="field-input" placeholder="Enter a prompt to test both models simultaneously...">
+          <button class="btn btn-primary" onclick="runCompare()">Run Both</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div>
+            <div id="cmp-meta-a" class="section-head" style="margin-bottom:4px;"><span>Model A</span></div>
+            <pre id="cmp-out-a" class="preview-pre" style="min-height:220px;max-height:46vh;"></pre>
+          </div>
+          <div>
+            <div id="cmp-meta-b" class="section-head" style="margin-bottom:4px;"><span>Model B</span></div>
+            <pre id="cmp-out-b" class="preview-pre" style="min-height:220px;max-height:46vh;"></pre>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -709,6 +775,8 @@
     let pendingAttachments = [];
     let agentMode = true;
     let thinkMode = true;
+    let unrestrictedMode = true;
+    let deepResearchMode = false;
     let autoWebSearch = false;
     let activeAbort = null;
 
@@ -797,6 +865,7 @@
       document.getElementById("panel-" + tab).classList.add("active");
       if (tab === "files") refreshFiles();
       if (tab === "skills") refreshSkills();
+      if (tab === "memory") refreshMemory();
     }
 
     function toggleChip(which) {
@@ -810,6 +879,16 @@
         const el = document.getElementById("chip-think");
         el.classList.toggle("on", thinkMode);
         el.textContent = thinkMode ? "🧠 Deep Think: ON" : "🧠 Deep Think: OFF";
+      } else if (which === "unrestricted") {
+        unrestrictedMode = !unrestrictedMode;
+        const el = document.getElementById("chip-unrestricted");
+        el.classList.toggle("on", unrestrictedMode);
+        el.textContent = unrestrictedMode ? "🔓 Unrestricted: ON" : "🔓 Unrestricted: OFF";
+      } else if (which === "research") {
+        deepResearchMode = !deepResearchMode;
+        const el = document.getElementById("chip-research");
+        el.classList.toggle("on", deepResearchMode);
+        el.textContent = deepResearchMode ? "🔬 Deep Research: ON" : "🔬 Deep Research: OFF";
       } else {
         autoWebSearch = !autoWebSearch;
         const el = document.getElementById("chip-web");
@@ -1058,6 +1137,8 @@
             role: document.getElementById("role-select").value,
             agent_mode: agentMode,
             think: thinkMode,
+            unrestricted: unrestrictedMode,
+            deep_research: deepResearchMode,
             auto_web_search: autoWebSearch,
             num_ctx: Number(document.getElementById("ctx-select").value),
           }),
@@ -1279,16 +1360,17 @@
         const prev = sel.value || saved;
         sel.innerHTML = "";
         const models = (data.models || []).map(m => m.name);
-        // Prefer largest capable Qwen thinking/abliterated models first
+        // Prefer fast 100%-GPU unrestricted Qwen3.5 4B, then 9B/8B unrestricted thinking models
         models.sort((a, b) => {
           const score = n =>
-            n.includes("qwen3.5-abliterated:9b") ? 0 :
-            n.includes("qwen3.5:9b") ? 1 :
-            n.includes("qwen3-abliterated:8b") ? 2 :
-            n.includes("qwen3:8b") ? 3 :
-            n.includes("qwen3.5-abliterated") ? 4 :
-            n.includes("abliterated") ? 5 :
-            n.includes("qwen2.5-coder:7b") ? 6 : 10;
+            n.includes("qwen3.5-abliterated:4b") ? 0 :
+            n.includes("qwen3.5-rana:4b") ? 1 :
+            n.includes("qwen3.5-abliterated:9b") ? 2 :
+            n.includes("qwen3-8b-abliterated") ? 3 :
+            n.includes("qwen3-abliterated:8b") ? 4 :
+            n.includes("qwen3.5:4b") ? 5 :
+            n.includes("abliterated") ? 6 :
+            n.includes("qwen2.5-coder:7b") ? 7 : 10;
           return score(a) - score(b);
         });
         models.forEach(name => {
@@ -1301,8 +1383,8 @@
           sel.value = prev;
         } else {
           const preferred =
+            models.find(n => n.includes("qwen3.5-abliterated:4b")) ||
             models.find(n => n.includes("qwen3.5-abliterated:9b")) ||
-            models.find(n => n.includes("qwen3.5-abliterated")) ||
             models[0];
           if (preferred) sel.value = preferred;
         }
@@ -1396,12 +1478,216 @@
       }
     });
 
+    // Persistent Memory (SQLite + FTS5)
+    async function refreshMemory() {
+      const q = (document.getElementById("mem-search")?.value || "").trim();
+      const res = await fetch("/api/memory" + (q ? `?q=${encodeURIComponent(q)}` : ""));
+      const data = await res.json();
+      const box = document.getElementById("memory-list");
+      if (!box) return;
+      box.innerHTML = "";
+      const items = data.memories || [];
+      if (!items.length) {
+        box.innerHTML = '<div style="font-size:12px;color:var(--text-dim);">No memories saved yet. Add one above or ask Axon to remember something.</div>';
+        return;
+      }
+      items.forEach(m => {
+        const div = document.createElement("div");
+        div.className = "list-item";
+        div.innerHTML = `
+          <div class="item-main">
+            <div class="item-title">${escapeHtml(m.key)}</div>
+            <div class="item-sub" title="${escapeHtml(m.content)}">[${escapeHtml(m.category)}] ${escapeHtml(m.content)}</div>
+          </div>
+          <button class="btn btn-sm btn-danger" title="Delete memory">✕</button>
+        `;
+        div.querySelector("button").onclick = async () => {
+          await fetch(`/api/memory/${encodeURIComponent(m.id)}`, { method: "DELETE" });
+          refreshMemory();
+        };
+        box.appendChild(div);
+      });
+    }
+
+    async function saveMemory() {
+      const keyEl = document.getElementById("mem-key");
+      const contEl = document.getElementById("mem-content");
+      const key = keyEl.value.trim();
+      const content = contEl.value.trim();
+      if (!key || !content) return;
+      await fetch("/api/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, content, category: "user" }),
+      });
+      keyEl.value = "";
+      contEl.value = "";
+      refreshMemory();
+    }
+
+    // Rig Cookbook, Unload & Connectors
+    async function openCookbookModal() {
+      document.getElementById("cookbook-modal").classList.add("open");
+      await refreshCookbook();
+    }
+    function closeCookbookModal() { document.getElementById("cookbook-modal").classList.remove("open"); }
+
+    async function refreshCookbook() {
+      try {
+        const [cbRes, stRes] = await Promise.all([fetch("/api/cookbook"), fetch("/api/status")]);
+        const cb = await cbRes.json();
+        const st = await stRes.json();
+        const r = cb.rig || {};
+        document.getElementById("rig-summary").textContent =
+          `${r.gpu_name || "CPU"} | VRAM: ${r.vram_free_gb}/${r.vram_total_gb} GB free | RAM: ${r.ram_free_gb}/${r.ram_total_gb} GB free | Threads: ${r.cpu_cores_logical} | KV: ${r.kv_cache_type} | FlashAttn: ${r.flash_attention}`;
+
+        const loadedBox = document.getElementById("loaded-models-box");
+        loadedBox.innerHTML = "";
+        const running = st.running_models || [];
+        if (!running.length) {
+          loadedBox.innerHTML = '<div style="font-size:12px;color:var(--text-dim);">No model currently loaded in VRAM.</div>';
+        } else {
+          running.forEach(rm => {
+            const d = document.createElement("div");
+            d.className = "list-item";
+            const gb = rm.size ? (rm.size / 1e9).toFixed(2) + " GB" : "";
+            d.innerHTML = `<div class="item-main"><div class="item-title">${escapeHtml(rm.name)}</div><div class="item-sub">${gb} · ctx ${rm.context_length || ""}</div></div><button class="btn btn-sm btn-danger">Unload</button>`;
+            d.querySelector("button").onclick = async () => {
+              await fetch("/api/models/unload", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: rm.name }) });
+              refreshCookbook();
+              refreshStatus();
+            };
+            loadedBox.appendChild(d);
+          });
+        }
+
+        const list = document.getElementById("cookbook-list");
+        list.innerHTML = "";
+        (cb.models || []).forEach(m => {
+          const d = document.createElement("div");
+          d.className = "list-item";
+          const badges = [m.fit, m.unrestricted ? "Unrestricted" : "Aligned", m.thinking ? "Think" : "", m.tools ? "Tools" : "", m.vision ? "Vision" : ""].filter(Boolean).join(" · ");
+          const actionBtn = m.installed
+            ? `<button class="btn btn-primary btn-sm">Use</button>`
+            : `<button class="btn btn-sm">Pull</button>`;
+          d.innerHTML = `<div class="item-main"><div class="item-title">${escapeHtml(m.tag)} (${m.size_gb} GB)</div><div class="item-sub">${escapeHtml(badges)} — ${escapeHtml(m.notes)}</div></div>${actionBtn}`;
+          d.querySelector("button").onclick = () => {
+            if (m.installed) {
+              const sel = document.getElementById("model-select");
+              sel.value = m.tag;
+              localStorage.setItem("axon_selected_model", m.tag);
+              document.getElementById("ctx-select").value = String(m.recommended_ctx || 8192);
+              closeCookbookModal();
+            } else {
+              closeCookbookModal();
+              openPullModal();
+              startPull(m.tag);
+            }
+          };
+          list.appendChild(d);
+        });
+      } catch (e) {
+        document.getElementById("rig-summary").textContent = "Failed to scan rig: " + e.message;
+      }
+    }
+
+    async function probeConnector() {
+      const base_url = document.getElementById("conn-url").value.trim();
+      const api_key = document.getElementById("conn-key").value.trim();
+      const out = document.getElementById("conn-status");
+      if (!base_url) { out.textContent = "Enter a base URL (e.g. http://127.0.0.1:1234/v1)."; return; }
+      out.textContent = "Probing...";
+      const res = await fetch("/api/connectors/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url, api_key }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        out.style.color = "var(--success)";
+        out.textContent = `Connected! Found ${(data.models || []).length} models: ${(data.models || []).slice(0, 5).join(", ")}`;
+      } else {
+        out.style.color = "var(--danger)";
+        out.textContent = `Offline/Error: ${data.error || data.status}`;
+      }
+    }
+
+    // Side-by-Side Compare Mode
+    function openCompareModal() {
+      const src = document.getElementById("model-select");
+      const selA = document.getElementById("cmp-model-a");
+      const selB = document.getElementById("cmp-model-b");
+      selA.innerHTML = src.innerHTML;
+      selB.innerHTML = src.innerHTML;
+      if (selB.options.length > 1) selB.selectedIndex = 1;
+      document.getElementById("compare-modal").classList.add("open");
+    }
+    function closeCompareModal() { document.getElementById("compare-modal").classList.remove("open"); }
+
+    async function streamSingleCompare(model, prompt, outEl, metaEl) {
+      outEl.textContent = "Running...";
+      metaEl.textContent = model;
+      let text = "";
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: prompt }],
+            role: "direct",
+            agent_mode: false,
+            think: thinkMode,
+            unrestricted: unrestrictedMode,
+            num_ctx: Number(document.getElementById("ctx-select").value),
+          }),
+        });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop();
+          for (const l of lines) {
+            if (!l.trim()) continue;
+            try {
+              const p = JSON.parse(l);
+              if (p.type === "token") { text += p.delta; outEl.textContent = text; }
+              else if (p.type === "metrics" && p.eval_duration > 0) {
+                const tps = (p.eval_count / (p.eval_duration / 1e9)).toFixed(1);
+                metaEl.textContent = `${model} · ${p.eval_count} tok · ${tps} tok/s`;
+              } else if (p.type === "error") {
+                outEl.textContent = "Error: " + p.error;
+              }
+            } catch {}
+          }
+        }
+      } catch (e) {
+        outEl.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function runCompare() {
+      const prompt = document.getElementById("cmp-prompt").value.trim();
+      if (!prompt) return;
+      const mA = document.getElementById("cmp-model-a").value;
+      const mB = document.getElementById("cmp-model-b").value;
+      await Promise.all([
+        streamSingleCompare(mA, prompt, document.getElementById("cmp-out-a"), document.getElementById("cmp-meta-a")),
+        streamSingleCompare(mB, prompt, document.getElementById("cmp-out-b"), document.getElementById("cmp-meta-b")),
+      ]);
+    }
+
     window.onload = () => {
       loadSessions();
       refreshStatus();
       refreshModels();
       refreshFiles();
       refreshSkills();
+      refreshMemory();
       setInterval(refreshStatus, 10000);
     };
   </script>
