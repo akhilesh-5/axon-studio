@@ -373,6 +373,30 @@ async def read_workspace_file(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
+async def delete_workspace_file(request: Request):
+    data = await request.json()
+    raw_path = (data.get("path") or "").strip()
+    if not raw_path:
+        return JSONResponse({"error": "Missing path parameter"}, status_code=400)
+    ws: Path = STATE["workspace"].resolve()
+    p = Path(raw_path)
+    target = (ws / p).resolve() if not p.is_absolute() else p.resolve()
+    try:
+        target.relative_to(ws)
+    except ValueError:
+        return JSONResponse({"error": "Refusing to delete outside active workspace"}, status_code=403)
+    if not target.exists():
+        return JSONResponse({"error": "File not found"}, status_code=404)
+    try:
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+        else:
+            return JSONResponse({"error": "Target is a directory, not a file"}, status_code=400)
+        return JSONResponse({"status": "deleted", "path": str(target)})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
 async def api_list_skills(_request: Request):
     return JSONResponse({"skills": list_skills(), "skills_dir": str(SKILLS_ROOT)})
 
@@ -448,6 +472,7 @@ routes = [
     Route("/api/files/upload", upload_files, methods=["POST"]),
     Route("/api/files/download", download_workspace_file),
     Route("/api/files/read", read_workspace_file, methods=["POST"]),
+    Route("/api/files/delete", delete_workspace_file, methods=["POST"]),
     Route("/api/skills", api_list_skills),
     Route("/api/skills/upload", api_upload_skill, methods=["POST"]),
     Route("/api/skills/create", api_create_skill, methods=["POST"]),

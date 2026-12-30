@@ -1230,12 +1230,40 @@
               <div class="item-title">${escapeHtml(f.name)}</div>
               <div class="item-sub">${escapeHtml(f.rel_path)} · ${kb}</div>
             </div>
-            <a class="btn btn-sm" href="/api/files/download?path=${encodeURIComponent(f.path)}" title="Download">⬇</a>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <a class="btn btn-sm" href="/api/files/download?path=${encodeURIComponent(f.path)}" title="Download">⬇</a>
+              <button class="btn btn-sm btn-danger" title="Delete file">✕</button>
+            </div>
           `;
           item.querySelector(".item-main").onclick = () => previewFile(f.path, f.name);
+          item.querySelector("button").onclick = (ev) => {
+            ev.stopPropagation();
+            deleteWorkspaceFile(f.path, f.name);
+          };
           list.appendChild(item);
         });
       } catch {}
+    }
+
+    async function deleteWorkspaceFile(path, name) {
+      if (!confirm(`Delete "${name}" from your workspace?`)) return;
+      try {
+        const res = await fetch("/api/files/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(err.error || "Failed to delete file.");
+          return;
+        }
+        pendingAttachments = pendingAttachments.filter(a => a.path !== path);
+        renderAttachments();
+        refreshFiles();
+      } catch (e) {
+        alert("Delete failed: " + e.message);
+      }
     }
 
     async function changeWorkspace() {

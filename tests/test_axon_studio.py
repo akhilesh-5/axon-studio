@@ -44,6 +44,10 @@ class TestAxonStudio(unittest.TestCase):
             "local-rig-optimizer",
             "memory-workflows",
             "api-connector-builder",
+            "data-analysis-python",
+            "git-workflow",
+            "tool-routing-playbook",
+            "windows-powershell",
         }
         self.assertTrue(expected.issubset(slugs), f"Missing skills: {expected - slugs}")
         for slug in expected:
@@ -196,7 +200,18 @@ class TestAxonStudio(unittest.TestCase):
         self.assertEqual(client.get("/api/connectors").status_code, 200)
         sk_resp = client.get("/api/skills")
         self.assertEqual(sk_resp.status_code, 200)
-        self.assertGreaterEqual(len(sk_resp.json().get("skills", [])), 14)
+        self.assertGreaterEqual(len(sk_resp.json().get("skills", [])), 18)
+
+        # Verify workspace file delete succeeds inside workspace and rejects traversal outside it
+        ws: Path = web_server.STATE["workspace"]
+        tmp_file = ws / "_axon_delete_test.tmp"
+        tmp_file.write_text("temp", encoding="utf-8")
+        del_ok = client.post("/api/files/delete", json={"path": str(tmp_file)})
+        self.assertEqual(del_ok.status_code, 200)
+        self.assertFalse(tmp_file.exists())
+
+        del_bad = client.post("/api/files/delete", json={"path": str(LAB_ROOT / "README.md")})
+        self.assertEqual(del_bad.status_code, 403)
 
         for fname in (
             "agent_engine.py",
